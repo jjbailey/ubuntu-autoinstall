@@ -23,7 +23,16 @@ if [[ $EUID -ne 0 ]] ; then
     exit 1
 fi
 
+RUN_UID=${SUDO_UID:-$EUID}
+RUN_GID=${SUDO_GID:-$(id -g)}
+OUTDIR_CREATED=false
+if [[ ! -d $OUTDIR ]] ; then
+    OUTDIR_CREATED=true
+fi
 mkdir -p "$OUTDIR"
+if [[ $OUTDIR_CREATED == true ]] ; then
+    chown "$RUN_UID:$RUN_GID" "$OUTDIR"
+fi
 
 if [ ! -w "$OUTDIR" ] ; then
     echo "ERROR: Output directory not writable: $OUTDIR"
@@ -31,14 +40,20 @@ if [ ! -w "$OUTDIR" ] ; then
 fi
 
 MNT=$(mktemp -d)
+FILE_LIST=""
 
 cleanup()
 {
     umount "$MNT" 2> /dev/null || true
     rmdir "$MNT" 2> /dev/null || true
+    if [[ -n ${FILE_LIST:-} ]] ; then
+        rm -f -- "$FILE_LIST"
+    fi
 }
 
 trap cleanup EXIT
+
+FILE_LIST=$(mktemp)
 
 echo "[+] Mounting ISO..."
 
@@ -49,33 +64,12 @@ fi
 
 echo "[+] Searching for kernel, initrd, and squashfs root filesystem..."
 
-KERNEL=""
-INITRD=""
-KERNEL_COUNT=0
-INITRD_COUNT=0
+KERNEL_LIST=()
+INITRD_LIST=()
 
 SQUASHFS_LIST=()
 
-while IFS= read -r -d '' f ; do
-    fname="$(basename "$f")"
-    case "$fname" in
-        linux | vmlinuz* | bzImage | vmlinux)
-            if [ -z "$KERNEL" ] ; then
-                KERNEL="$f"
-            fi
-            KERNEL_COUNT=$((KERNEL_COUNT + 1))
-            ;;
-        initrd* | initramfs*)
-            if [ -z "$INITRD" ] ; then
-                INITRD="$f"
-            fi
-            INITRD_COUNT=$((INITRD_COUNT + 1))
-            ;;
-        *.squashfs | install.img)
-            SQUASHFS_LIST+=("$f")
-            ;;
-    esac
-done < <(find "$MNT" -type f \( \
+find "$MNT" -type f \( \
     -name 'linux' -o \
     -name 'vmlinuz*' -o \
     -name 'bzImage' -o \
@@ -84,18 +78,53 @@ done < <(find "$MNT" -type f \( \
     -name 'initramfs*' -o \
     -name '*.squashfs' -o \
     -name 'install.img' \
-    \) -print0 | sort -z)
+    \) -print0 | sort -z > "$FILE_LIST"
 
-if [[ -z $KERNEL || -z $INITRD ]] ; then
+while IFS= read -r -d '' f ; do
+    fname=${f##*/}
+    case "$fname" in
+        linux | vmlinuz* | bzImage | vmlinux)
+            KERNEL_LIST+=("$f")
+            ;;
+        initrd* | initramfs*)
+            INITRD_LIST+=("$f")
+            ;;
+        *.squashfs | install.img)
+            SQUASHFS_LIST+=("$f")
+            ;;
+    esac
+done < "$FILE_LIST"
+
+if [[ ${#KERNEL_LIST[@]} -eq 0 || ${#INITRD_LIST[@]} -eq 0 ]] ; then
     echo "[-] Failed to locate kernel or initrd"
     exit 1
 fi
 
-if [ "$KERNEL_COUNT" -gt 1 ] ; then
-    echo "[!] Warning: Multiple kernel files found ($KERNEL_COUNT), using $KERNEL"
-fi
-if [ "$INITRD_COUNT" -gt 1 ] ; then
-    echo "[!] Warning: Multiple initrd files found ($INITRD_COUNT), using $INITRD"
+KERNEL=""
+INITRD=""
+if [[ ${#KERNEL_LIST[@]} -eq 1 && ${#INITRD_LIST[@]} -eq 1 ]] ; then
+    KERNEL=${KERNEL_LIST[0]}
+    INITRD=${INITRD_LIST[0]}
+else
+    MATCH_COUNT=0
+    for kernel_candidate in "${KERNEL_LIST[@]}" ; do
+        for initrd_candidate in "${INITRD_LIST[@]}" ; do
+            if [[ ${kernel_candidate%/*} == "${initrd_candidate%/*}" ]] ; then
+                MATCH_COUNT=$((MATCH_COUNT + 1))
+                KERNEL=$kernel_candidate
+                INITRD=$initrd_candidate
+            fi
+        done
+    done
+
+    if [[ $MATCH_COUNT -ne 1 ]] ; then
+        echo "ERROR: Could not identify one unambiguous kernel/initrd pair"
+        echo "       Kernel candidates:"
+        printf '         %s\n' "${KERNEL_LIST[@]}"
+        echo "       Initrd candidates:"
+        printf '         %s\n' "${INITRD_LIST[@]}"
+        exit 1
+    fi
 fi
 
 echo "[+] Kernel : $KERNEL"
@@ -113,7 +142,29 @@ echo "[+] Checking available disk space..."
 TOTAL_SIZE=0
 TOTAL_SIZE=$((TOTAL_SIZE + $(stat -c%s "$KERNEL")))
 TOTAL_SIZE=$((TOTAL_SIZE + $(stat -c%s "$INITRD")))
-for f in ${SQUASHFS_LIST[@]+"${SQUASHFS_LIST[@]}"} ; do
+DEST_NAMES=()
+register_destination()
+{
+    local source=$1
+    local name=${source##*/}
+    local previous
+
+    for previous in "${DEST_NAMES[@]}" ; do
+        if [[ $previous == "$name" ]] ; then
+            echo "ERROR: Multiple input files would overwrite $OUTDIR/$name"
+            return 1
+        fi
+    done
+    DEST_NAMES+=("$name")
+}
+
+register_destination "$KERNEL"
+register_destination "$INITRD"
+for f in "${SQUASHFS_LIST[@]}" ; do
+    register_destination "$f"
+done
+
+for f in "${SQUASHFS_LIST[@]}" ; do
     TOTAL_SIZE=$((TOTAL_SIZE + $(stat -c%s "$f")))
 done
 
@@ -125,29 +176,30 @@ if [ "$AVAIL_KB" -lt "$TOTAL_SIZE_KB" ] ; then
 fi
 
 echo "[+] Copying files to $OUTDIR..."
-cp -p "$KERNEL" "$OUTDIR"
-if [ ! -f "$OUTDIR/$(basename "$KERNEL")" ] || [ "$(stat -c%s "$KERNEL")" != "$(stat -c%s "$OUTDIR/$(basename "$KERNEL")")" ] ; then
-    echo "ERROR: Failed to copy kernel"
-    exit 1
-fi
 
-cp -p "$INITRD" "$OUTDIR"
-if [ ! -f "$OUTDIR/$(basename "$INITRD")" ] || [ "$(stat -c%s "$INITRD")" != "$(stat -c%s "$OUTDIR/$(basename "$INITRD")")" ] ; then
-    echo "ERROR: Failed to copy initrd"
-    exit 1
-fi
+copy_file()
+{
+    local source=$1
+    local destination="$OUTDIR/${source##*/}"
 
-for f in ${SQUASHFS_LIST[@]+"${SQUASHFS_LIST[@]}"} ; do
-    cp -p "$f" "$OUTDIR"
-    if [ ! -f "$OUTDIR/$(basename "$f")" ] || [ "$(stat -c%s "$f")" != "$(stat -c%s "$OUTDIR/$(basename "$f")")" ] ; then
-        echo "ERROR: Failed to copy $(basename "$f")"
-        exit 1
+    cp --remove-destination --preserve=mode,timestamps -- "$source" "$destination"
+    chown "$RUN_UID:$RUN_GID" "$destination"
+    if [ ! -f "$destination" ] || [ "$(stat -c%s "$source")" != "$(stat -c%s "$destination")" ] ; then
+        echo "ERROR: Failed to copy ${source##*/}"
+        return 1
     fi
+}
+
+copy_file "$KERNEL"
+copy_file "$INITRD"
+
+for f in "${SQUASHFS_LIST[@]}" ; do
+    copy_file "$f"
 done
 
 echo "[+] Done."
-echo "Kernel: $OUTDIR/$(basename "$KERNEL")"
-echo "Initrd: $OUTDIR/$(basename "$INITRD")"
-for f in ${SQUASHFS_LIST[@]+"${SQUASHFS_LIST[@]}"} ; do
-    echo "Root FS: $OUTDIR/$(basename "$f")"
+echo "Kernel: $OUTDIR/${KERNEL##*/}"
+echo "Initrd: $OUTDIR/${INITRD##*/}"
+for f in "${SQUASHFS_LIST[@]}" ; do
+    echo "Root FS: $OUTDIR/${f##*/}"
 done

@@ -225,28 +225,34 @@ setting the nocloud device:
 
 ### Example iPXE Menu Entry
 
-The Ubuntu Autoinstall ISO can be used in a iPXE setup. Use
+The Ubuntu Autoinstall ISO can be used in an iPXE setup. Use
 `kernel-extractor.sh` to pull `vmlinuz` and `initrd` out of the ISO built
-above. The following iPXE menu uses the cloud-init user-data file in the uai
-directory on an iPXE server:
+above. The ISO contains the NoCloud `server/user-data` and `server/meta-data`
+files; the kernel command line points cloud-init at that seed after casper
+mounts the downloaded ISO at `/cdrom`:
 
 ```text
 /tftpboot/uai
-├── /tftpboot/uai/initrd
-├── /tftpboot/uai/server
-│   ├── /tftpboot/uai/server/meta-data
-│   └── /tftpboot/uai/server/user-data
-├── /tftpboot/uai/uai.iso
-└── /tftpboot/uai/vmlinuz
+├── initrd
+├── server
+│   ├── meta-data
+│   ├── user-data -> user-data-bios+efi.yml
+│   ├── user-data-bios+efi.yml
+│   ├── user-data-bios.yml
+│   ├── user-data-efi.yml
+│   └── user-data-one-part.yml
+├── uai.iso
+└── vmlinuz
 ```
 
 ```text
 :uai
-kernel http://10.0.0.6/uai/vmlinuz
-initrd http://10.0.0.6/uai/initrd
+set base http://192.168.1.6/uai
+kernel ${base}/vmlinuz
+initrd ${base}/initrd
 imgargs vmlinuz initrd=initrd ip=dhcp \
-    url=http://10.0.0.6/uai/uai.iso autoinstall \
-    cloud-config-url=http://10.0.0.6/uai/server/user-data ---
+    url=${base}/uai.iso cloud-config-url=/dev/null \
+    autoinstall ds=nocloud;s=/cdrom/server/ ---
 boot
 ```
 
