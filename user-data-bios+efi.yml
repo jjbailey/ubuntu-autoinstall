@@ -15,21 +15,13 @@ autoinstall:
     realname: Ubuntu
     password: $6$rbCRwNjOuZE.pxYD$Lj0WBvUnVX4gC4FBCGqU1ZGRf0tCeGT8rmfIMniJ/Xkb8HZLxa2lOPBPrfDy5HzJVX0MzD3XPW2YTC3XMCgcB1
 
-  network:
-    version: 2
-    renderer: networkd
-    ethernets:
-      id0:
-        match:
-          name: e*
-        dhcp4: true
-
   ssh:
     allow-pw: true
     install-server: true
 
   apt:
-    preserve_sources_list: true
+    preserve_sources_list: false
+    fallback: abort
 
   packages:
     - build-essential
